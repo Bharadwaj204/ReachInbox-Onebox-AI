@@ -859,6 +859,7 @@
                 </div>
             </div>
             <div class="header-status">
+                <a id="toggleSamples" class="status-pill" href="?demo=1" style="color:white;font-weight:600">Try sample inbox</a>
                 <div class="status-pill">
                     <div class="status-indicator"></div>
                     <span id="accountCount">📧 Loading...</span>
@@ -955,9 +956,9 @@
             <!-- Content Area -->
             <main class="content-area" id="contentPanel">
                 <div class="content-header">
-                    <h2 class="content-title">Email Inbox</h2>
+                    <h2 class="content-title" id="inboxTitle">Email Inbox</h2>
                     <div style="display: flex; gap: 10px; align-items: center;">
-                        <div class="email-stats" id="emailCount">Loading emails...</div>
+                        <div class="email-stats" aria-live="polite" id="emailCount">Loading emails...</div>
                         <button id="refreshEmails" class="action-button secondary" style="padding: 6px 12px; font-size: 0.9rem;">
                             <i class="fas fa-sync-alt"></i> Refresh
                         </button>
@@ -1045,8 +1046,55 @@
             dateTo: ''
         };
         
+        // The demo is isolated from live accounts, mail sync, webhooks and AI calls.
+        const demo = new URLSearchParams(location.search).get('demo') === '1';
+        const emptyDetails = emailDetails.innerHTML;
+        const sampleAccounts = [
+            {id: 'sales', email: 'sales@example.com'},
+            {id: 'events', email: 'events@example.org'}
+        ];
+        const sampleEmails = [
+            ['Alex Reed', 'Orchid launch proposal', 'Can we review the pricing and schedule for the Orchid launch?', 'Interested', .94, 0, 'orchid'],
+            ['Maya Chen', 'Workshop confirmed', 'Our design workshop is booked for Tuesday. The agenda is ready.', 'Meeting Booked', .88, 1, 'workshop'],
+            ['Sam Lee', 'Re: Orchid launch proposal', 'Thanks for sending the pricing sheet. We will pass this time.', 'Not Interested', .72, 0, 'orchid'],
+            ['Jamie Park', 'Away from the office', 'I am away until Monday. The events team can help with registrations.', 'Out of Office', .97, 1],
+            ['Demo Offers', 'Sample promotion', 'This fictional offer illustrates the spam category.', 'Spam', .43, 0],
+            ['Robin Shah', 'Autumn event request', 'Please send the venue capacity and accessibility details.', 'Interested', .62, 1]
+        ].map(([from,subject,body,aiCategory,aiConfidence,account,threadId],i) => {
+            const date = new Date();
+            date.setDate(date.getDate()-i);
+            date.setHours(12,0,0,0);
+            const recipient = sampleAccounts[account];
+            return {id:'sample-'+i, from,subject,body,aiCategory,aiConfidence,threadId,
+                accountId:recipient.id,to:recipient.email,folder:'INBOX',date:date.toISOString()};
+        });
+
+        function filterSamples(params) {
+            const term = (params.get('q') || '').toLowerCase();
+            return sampleEmails.filter(m => {
+                const date = new Date(m.date);
+                const day = [date.getFullYear(), String(date.getMonth()+1).padStart(2,'0'),
+                    String(date.getDate()).padStart(2,'0')].join('-');
+                return [m.from,m.to,m.subject,m.body].some(value => value.toLowerCase().includes(term))
+                    && ['accountId','folder','aiCategory'].every(k => !params.has(k) || params.get(k) === m[k])
+                    && m.aiConfidence >= Number(params.get('minConfidence') || 0)
+                    && (!params.has('hasThread') || String(Boolean(m.threadId)) === params.get('hasThread'))
+                    && (!params.has('dateFrom') || day >= params.get('dateFrom'))
+                    && (!params.has('dateTo') || day <= params.get('dateTo'));
+            });
+        }
+
+        let requestNumber = 0;
         // Initialize the application
         document.addEventListener('DOMContentLoaded', async () => {
+            if (demo) {
+                document.getElementById('inboxTitle').textContent = 'Sample inbox';
+                document.querySelector('.brand-info p').textContent = 'Fictional messages and example labels. No mail is sent.';
+                const toggle = document.getElementById('toggleSamples');
+                toggle.textContent = 'Exit sample inbox';
+                toggle.href = location.pathname;
+                emailDetails.querySelector('.no-email-description').textContent = 'Select a message to review its sample label and confidence.';
+            }
             await loadAccounts();
             // Reset filters to undefined values to avoid sending empty strings
             activeFilters = {
@@ -1075,6 +1123,7 @@
             // Enter key for search
             searchInput.addEventListener('keypress', (e) => {
                 if (e.key === 'Enter') {
+                    clearTimeout(searchTimeout);
                     loadEmails();
                 }
             });
@@ -1194,18 +1243,21 @@
         
         // Update status indicators
         function updateStatusIndicators() {
-            // Simulate connection status update
-            setTimeout(() => {
-                connectionStatus.innerHTML = '<div class="status-indicator"></div> <span>⚡ Connected</span>';
-            }, 2000);
+            if (demo) connectionStatus.textContent = 'Sample data';
         }
-        
+
+        async function getJSON(url) {
+            const response = await fetch(url);
+            if (!response.ok) throw new Error('Request failed (' + response.status + ')');
+            return response.json();
+        }
+
         // Load accounts function
         async function loadAccounts() {
             try {
-                const response = await fetch(`${API_BASE}/accounts`);
-                const accounts = await response.json();
-                
+                const accounts = demo ? sampleAccounts : await getJSON(API_BASE + '/accounts');
+                if (!Array.isArray(accounts)) throw new Error('Invalid accounts response');
+
                 // Update account count
                 accountCount.textContent = `📧 ${accounts.length} Account${accounts.length !== 1 ? 's' : ''}`;
                 
@@ -1230,7 +1282,7 @@
                     const option = document.createElement('div');
                     option.className = 'filter-option';
                     option.dataset.account = account.id;
-                    option.innerHTML = `<i class="fas fa-envelope"></i> <span>${account.email}</span>`;
+                    option.innerHTML = `<i class="fas fa-envelope"></i> <span>${escapeHtml(account.email)}</span>`;
                     option.addEventListener('click', () => {
                         document.querySelectorAll('.filter-option[data-account]').forEach(opt => opt.classList.remove('active'));
                         option.classList.add('active');
@@ -1246,7 +1298,9 @@
         }
         
         // Load emails function
-        async function loadEmails(retryCount = 0) {
+        async function loadEmails() {
+            const request = ++requestNumber;
+            clearTimeout(searchTimeout);
             try {
                 // Show loading state
                 emailList.innerHTML = '<div class="loading">Loading emails...</div>';
@@ -1269,12 +1323,9 @@
                 }
                 
                 if (activeFilters.category) {
-                    // Properly encode the category name for URL
-                    const encodedCategory = encodeURIComponent(activeFilters.category);
-                    params.append('aiCategory', encodedCategory);
-                    console.log('Sending category filter:', activeFilters.category, 'Encoded:', encodedCategory); // Debug log
+                    params.set('aiCategory', activeFilters.category);
                 }
-                
+
                 if (activeFilters.dateFrom) {
                     params.append('dateFrom', activeFilters.dateFrom);
                 }
@@ -1291,25 +1342,17 @@
                     params.append('hasThread', activeFilters.hasThread);
                 }
                 
-                // Add parameter to request all emails (prevent default pagination)
-                params.append('limit', '0'); // 0 often means no limit
-                
-                const url = `${API_BASE}/search?${params.toString()}`;
-                console.log('Fetching emails from:', url); // Debug log
-                
-                // Make API request
-                const response = await fetch(url);
-                const emails = await response.json();
-                
-                console.log('Received emails:', emails.length); // Debug log
-                
-                // If we got 0 emails but IMAP has fetched emails, retry a few times
-                if (emails.length === 0 && retryCount < 3) {
-                    console.log(`No emails found, retrying in 2 seconds (attempt ${retryCount + 1}/3)...`);
-                    setTimeout(() => loadEmails(retryCount + 1), 2000);
-                    return;
+                const emails = demo ? filterSamples(params) : await getJSON(API_BASE + '/search?' + params.toString());
+                if (request !== requestNumber) return;
+                if (!Array.isArray(emails)) throw new Error('Invalid search response');
+                connectionStatus.textContent = demo ? 'Sample data' : 'Connected';
+                if (selectedEmailId && !emails.some(m => m.id === selectedEmailId)) {
+                    selectedEmailId = null;
+                    selectedEmail = null;
+                    emailDetails.innerHTML = emptyDetails;
+                    if (demo) emailDetails.querySelector('.no-email-description').textContent = 'Select a sample message.';
                 }
-                
+
                 // Store current emails
                 currentEmails = emails;
                 
@@ -1319,6 +1362,9 @@
                 // Render emails
                 renderEmails(emails);
             } catch (error) {
+                if (request !== requestNumber) return;
+                emailCount.textContent = 'Unavailable';
+                connectionStatus.textContent = 'Search unavailable';
                 console.error('Error loading emails:', error);
                 emailList.innerHTML = '<div class="error">Error loading emails. Please try again.</div>';
             }
@@ -1327,7 +1373,8 @@
         // Render emails function
         function renderEmails(emails) {
             if (emails.length === 0) {
-                emailList.innerHTML = '<div class="email-item" style="justify-content: center; grid-template-columns: 1fr;">No emails found matching your criteria</div>';
+                emailList.innerHTML = '<div style="padding: 24px; text-align:center">No emails found matching your criteria' +
+                    (!demo ? '<p style="margin-top:12px"><a href="?demo=1">Explore six fictional emails</a></p>' : '') + '</div>';
                 return;
             }
             
@@ -1374,21 +1421,18 @@
             emailDetails.innerHTML = '<div class="loading">Loading email details...</div>';
             
             try {
-                // Fetch email details
-                const response = await fetch(`${API_BASE}/${emailId}`);
-                const email = await response.json();
-                
-                if (email.error) {
-                    emailDetails.innerHTML = `<div class="error">Error: ${email.error}</div>`;
-                    return;
-                }
-                
+                const email = demo ? sampleEmails.find(m => m.id === emailId)
+                    : await getJSON(API_BASE + '/' + encodeURIComponent(emailId));
+                if (emailId !== selectedEmailId) return;
+                if (!email || email.error) throw new Error('Message unavailable');
+
                 // Store selected email
                 selectedEmail = email;
                 
                 // Render email details
                 renderEmailDetails(email);
             } catch (error) {
+                if (emailId !== selectedEmailId) return;
                 console.error('Error loading email details:', error);
                 emailDetails.innerHTML = '<div class="error">Error loading email details. Please try again.</div>';
             }
@@ -1518,6 +1562,12 @@
                 </div>
             `;
             
+            if (demo) {
+                emailDetails.querySelectorAll('.email-actions, .feedback-section, .suggested-reply').forEach(el => el.remove());
+                emailDetails.querySelector('.ai-analysis-title').textContent = 'Sample classification';
+                return;
+            }
+
             // Add event listener to generate reply button
             document.getElementById('generateReplyButton').addEventListener('click', () => {
                 generateSuggestedReply(email);
